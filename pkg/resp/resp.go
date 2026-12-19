@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	maxBulkSize = 64 * 1024 * 1024
-	maxArrayLen = 1024 * 1024
+	maxBulkSize     = 64 * 1024 * 1024
+	maxArrayLen     = 1024 * 1024
+	maxNestingDepth = 64
 )
 
 // Kind identifies a RESP v2 wire value type.
@@ -37,6 +38,13 @@ type Value struct {
 
 // ReadValue reads one complete RESP v2 element from r.
 func ReadValue(r *bufio.Reader) (Value, error) {
+	return readValueDepth(r, 0)
+}
+
+func readValueDepth(r *bufio.Reader, depth int) (Value, error) {
+	if depth > maxNestingDepth {
+		return Value{}, fmt.Errorf("RESP array nesting exceeds maximum depth %d", maxNestingDepth)
+	}
 	prefix, err := r.ReadByte()
 	if err != nil {
 		return Value{}, err
@@ -104,7 +112,7 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 		}
 		items := make([]Value, count)
 		for i := 0; i < count; i++ {
-			item, err := ReadValue(r)
+			item, err := readValueDepth(r, depth+1)
 			if err != nil {
 				return Value{}, err
 			}

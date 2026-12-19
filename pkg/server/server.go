@@ -101,6 +101,11 @@ func (s *Server) Addr() string {
 // Close stops accepting new connections, closes active client sockets, and waits for handlers to finish.
 func (s *Server) Close() error {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.wg.Wait()
+		return nil
+	}
 	s.closed = true
 	ln := s.listener
 	active := make([]net.Conn, 0, len(s.conns))
@@ -151,8 +156,17 @@ func (s *Server) handleConn(conn net.Conn) {
 			continue
 		}
 		args := make([]string, len(val.Array))
+		validArgs := true
 		for i, a := range val.Array {
+			if (a.Kind != resp.BulkString && a.Kind != resp.SimpleString) || a.Null {
+				validArgs = false
+				break
+			}
 			args[i] = a.Str
+		}
+		if !validArgs {
+			_, _ = conn.Write(resp.Encode(resp.Value{Kind: resp.ErrorKind, Str: "ERR protocol error: command arguments must be bulk strings"}))
+			continue
 		}
 		cmd := strings.ToUpper(args[0])
 

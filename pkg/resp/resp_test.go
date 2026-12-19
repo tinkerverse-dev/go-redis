@@ -84,6 +84,7 @@ func TestReadValueRejectsMalformedInput(t *testing.T) {
 		{"invalid negative array length", "*-5\r\n"},
 		{"oversized array length", "*999999999\r\n"},
 		{"truncated array elements", "*2\r\n$3\r\nGET\r\n"},
+		{"excessive array nesting", strings.Repeat("*1\r\n", 80) + "+OK\r\n"},
 	}
 
 	for _, tc := range badInputs {

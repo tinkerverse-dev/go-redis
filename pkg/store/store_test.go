@@ -45,6 +45,8 @@ func TestStoreStringsOptionsAndIncrOverflow(t *testing.T) {
 		{"SET", "k", "v", "PX", "-5"},
 		{"SET", "k", "v", "NX", "XX"},
 		{"SET", "k", "v", "UNKNOWN"},
+		{"SET", "k", "v", "EX", strconv.FormatInt(math.MaxInt64, 10)},
+		{"SET", "k", "v", "PX", strconv.FormatInt(math.MaxInt64, 10)},
 	} {
 		if v := s.Exec(bad); v.Kind != resp.ErrorKind {
 			t.Fatalf("expected error for %v, got %+v", bad, v)
@@ -105,6 +107,9 @@ func TestStoreTTLExpiryPersistAndKeys(t *testing.T) {
 	keys := s.Exec([]string{"KEYS", "a:*"})
 	if len(keys.Array) != 1 || keys.Array[0].Str != "a:1" {
 		t.Fatalf("unexpected KEYS a:*: %+v", keys)
+	}
+	if v := s.Exec([]string{"EXPIRE", "b:1", strconv.FormatInt(math.MaxInt64, 10)}); v.Kind != resp.ErrorKind {
+		t.Fatalf("expected EXPIRE overflow error, got %+v", v)
 	}
 	if v := s.Exec([]string{"EXPIRE", "b:1", "0"}); v.Int != 1 {
 		t.Fatalf("EXPIRE <=0 should delete key: %+v", v)

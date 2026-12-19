@@ -162,7 +162,7 @@ func (s *Store) Exec(args []string) resp.Value {
 					return resp.Value{Kind: resp.ErrorKind, Str: "ERR syntax error"}
 				}
 				sec, err := strconv.ParseInt(args[i+1], 10, 64)
-				if err != nil || sec <= 0 {
+				if err != nil || sec <= 0 || sec > math.MaxInt64/int64(time.Second) {
 					return resp.Value{Kind: resp.ErrorKind, Str: "ERR invalid expire time"}
 				}
 				hasTTL = true
@@ -173,7 +173,7 @@ func (s *Store) Exec(args []string) resp.Value {
 					return resp.Value{Kind: resp.ErrorKind, Str: "ERR syntax error"}
 				}
 				ms, err := strconv.ParseInt(args[i+1], 10, 64)
-				if err != nil || ms <= 0 {
+				if err != nil || ms <= 0 || ms > math.MaxInt64/int64(time.Millisecond) {
 					return resp.Value{Kind: resp.ErrorKind, Str: "ERR invalid expire time"}
 				}
 				hasTTL = true
@@ -285,6 +285,9 @@ func (s *Store) Exec(args []string) resp.Value {
 		if sec <= 0 {
 			delete(s.data, args[1])
 			return resp.Value{Kind: resp.IntegerKind, Int: 1}
+		}
+		if sec > math.MaxInt64/int64(time.Second) {
+			return resp.Value{Kind: resp.ErrorKind, Str: "ERR invalid expire time"}
 		}
 		it.hasTTL = true
 		it.expireAt = s.nowFn().Add(time.Duration(sec) * time.Second)

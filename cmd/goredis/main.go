@@ -33,6 +33,9 @@ func run(args []string, stdout, stderr io.Writer, stopCh <-chan struct{}) int {
 
 	srv, err := server.New(store.New(nil), aof)
 	if err != nil {
+		if aof != nil {
+			_ = aof.Close()
+		}
 		fmt.Fprintf(stderr, "init server failed: %v\n", err)
 		return 1
 	}

@@ -160,6 +160,12 @@ func TestMalformedRESPPipeliningAndGracefulClose(t *testing.T) {
 		t.Fatalf("expected error reply for malformed RESP, got %+v (err=%v)", v, err)
 	}
 
+	// Array with null/integer element must be rejected as protocol error
+	_, _ = conn.Write([]byte("*2\r\n$-1\r\n$1\r\na\r\n"))
+	if v, err := resp.ReadValue(r); err != nil || v.Kind != resp.ErrorKind {
+		t.Fatalf("expected error reply for null command argument, got %+v (err=%v)", v, err)
+	}
+
 	// Keep conn open and idle; Server.Close() must not deadlock
 	done := make(chan error, 1)
 	go func() {
@@ -172,6 +178,9 @@ func TestMalformedRESPPipeliningAndGracefulClose(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Server.Close deadlocked with an active idle client connection")
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("second Close should be idempotent, got %v", err)
 	}
 	_ = conn.Close()
 }
