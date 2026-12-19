@@ -2,6 +2,8 @@ package store
 
 import (
 	"fmt"
+	"math"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +21,21 @@ const (
 	typeHash
 	typeSet
 )
+
+func (e entryType) String() string {
+	switch e {
+	case typeString:
+		return "string"
+	case typeList:
+		return "list"
+	case typeHash:
+		return "hash"
+	case typeSet:
+		return "set"
+	default:
+		return "none"
+	}
+}
 
 type item struct {
 	kind     entryType
@@ -94,20 +111,100 @@ func (s *Store) Exec(args []string) resp.Value {
 	case "FLUSHALL":
 		s.data = make(map[string]*item)
 		return resp.Value{Kind: resp.SimpleString, Str: "OK"}
+	case "TYPE":
+		if len(args) != 2 {
+			return errWrongArgs(cmd)
+		}
+		it, ok := s.getValidLocked(args[1])
+		if !ok {
+			return resp.Value{Kind: resp.SimpleString, Str: "none"}
+		}
+		return resp.Value{Kind: resp.SimpleString, Str: it.kind.String()}
+	case "KEYS":
+		if len(args) != 2 {
+			return errWrongArgs(cmd)
+		}
+		pattern := args[1]
+		var matched []string
+		for k := range s.data {
+			if _, ok := s.getValidLocked(k); !ok {
+				continue
+			}
+			ok, err := path.Match(pattern, k)
+			if err != nil {
+				return resp.Value{Kind: resp.ErrorKind, Str: "ERR invalid pattern"}
+			}
+			if ok {
+				matched = append(matched, k)
+			}
+		}
+		sort.Strings(matched)
+		arr := make([]resp.Value, len(matched))
+		for i, k := range matched {
+			arr[i] = resp.Value{Kind: resp.BulkString, Str: k}
+		}
+		return resp.Value{Kind: resp.ArrayKind, Array: arr}
 	case "SET":
 		if len(args) < 3 {
 			return errWrongArgs(cmd)
 		}
-		it := &item{kind: typeString, str: args[2]}
-		if len(args) == 5 && strings.ToUpper(args[3]) == "EX" {
-			sec, err := strconv.ParseInt(args[4], 10, 64)
-			if err != nil || sec <= 0 {
-				return resp.Value{Kind: resp.ErrorKind, Str: "ERR invalid expire time"}
+		var (
+			hasTTL   bool
+			expireAt time.Time
+			onlyNX   bool
+			onlyXX   bool
+		)
+		for i := 3; i < len(args); {
+			opt := strings.ToUpper(args[i])
+			switch opt {
+			case "EX":
+				if i+1 >= len(args) || hasTTL {
+					return resp.Value{Kind: resp.ErrorKind, Str: "ERR syntax error"}
+				}
+				sec, err := strconv.ParseInt(args[i+1], 10, 64)
+				if err != nil || sec <= 0 {
+					return resp.Value{Kind: resp.ErrorKind, Str: "ERR invalid expire time"}
+				}
+				hasTTL = true
+				expireAt = s.nowFn().Add(time.Duration(sec) * time.Second)
+				i += 2
+			case "PX":
+				if i+1 >= len(args) || hasTTL {
+					return resp.Value{Kind: resp.ErrorKind, Str: "ERR syntax error"}
+				}
+				ms, err := strconv.ParseInt(args[i+1], 10, 64)
+				if err != nil || ms <= 0 {
+					return resp.Value{Kind: resp.ErrorKind, Str: "ERR invalid expire time"}
+				}
+				hasTTL = true
+				expireAt = s.nowFn().Add(time.Duration(ms) * time.Millisecond)
+				i += 2
+			case "NX":
+				if onlyXX {
+					return resp.Value{Kind: resp.ErrorKind, Str: "ERR syntax error"}
+				}
+				onlyNX = true
+				i++
+			case "XX":
+				if onlyNX {
+					return resp.Value{Kind: resp.ErrorKind, Str: "ERR syntax error"}
+				}
+				onlyXX = true
+				i++
+			default:
+				return resp.Value{Kind: resp.ErrorKind, Str: "ERR syntax error"}
 			}
-			it.hasTTL = true
-			it.expireAt = s.nowFn().Add(time.Duration(sec) * time.Second)
 		}
-		s.data[args[1]] = it
+		_, exists := s.getValidLocked(args[1])
+		if (onlyNX && exists) || (onlyXX && !exists) {
+			return resp.Value{Kind: resp.BulkString, Null: true}
+		}
+		s.data[args[1]] = &item{
+			kind:     typeString,
+			str:      args[2],
+			hasTTL:   hasTTL,
+			expireAt: expireAt,
+		}
 		return resp.Value{Kind: resp.SimpleString, Str: "OK"}
 	case "GET":
 		if len(args) != 2 {
@@ -165,10 +262,13 @@ func (s *Store) Exec(args []string) resp.Value {
 			cur = v
 		} else {
 			it = &item{kind: typeString}
-			s.data[args[1]] = it
+		}
+		if (delta > 0 && cur == math.MaxInt64) || (delta < 0 && cur == math.MinInt64) {
+			return resp.Value{Kind: resp.ErrorKind, Str: "ERR increment or decrement would overflow"}
 		}
 		cur += delta
 		it.str = strconv.FormatInt(cur, 10)
+		s.data[args[1]] = it
 		return resp.Value{Kind: resp.IntegerKind, Int: cur}
 	case "EXPIRE":
 		if len(args) != 3 {
@@ -351,6 +451,9 @@ func (s *Store) Exec(args []string) resp.Value {
 				removed++
 			}
 		}
+		if len(it.hash) == 0 {
+			delete(s.data, args[1])
+		}
 		return resp.Value{Kind: resp.IntegerKind, Int: removed}
 	case "HGETALL":
 		if len(args) != 2 {
@@ -409,6 +512,9 @@ func (s *Store) Exec(args []string) resp.Value {
 				delete(it.set, m)
 				removed++
 			}
+		}
+		if len(it.set) == 0 {
+			delete(s.data, args[1])
 		}
 		return resp.Value{Kind: resp.IntegerKind, Int: removed}
 	case "SMEMBERS":

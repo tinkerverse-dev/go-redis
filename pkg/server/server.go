@@ -19,12 +19,18 @@ type Server struct {
 	listener net.Listener
 	wg       sync.WaitGroup
 	mu       sync.Mutex
+	conns    map[net.Conn]struct{}
+	execMu   sync.RWMutex
 	closed   bool
 }
 
 // New creates a Server wired to s and an optional AOF file (replaying it if present).
 func New(s *store.Store, aof *store.AOF) (*Server, error) {
-	srv := &Server{Store: s, AOF: aof}
+	srv := &Server{
+		Store: s,
+		AOF:   aof,
+		conns: make(map[net.Conn]struct{}),
+	}
 	if aof != nil {
 		if err := aof.Replay(func(args []string) { _ = s.Exec(args) }); err != nil {
 			return nil, err
@@ -40,6 +46,11 @@ func (s *Server) ListenAndServe(addr string) error {
 		return err
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
 	s.listener = ln
 	s.mu.Unlock()
 
@@ -54,10 +65,24 @@ func (s *Server) ListenAndServe(addr string) error {
 			}
 			return err
 		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return nil
+		}
+		s.conns[conn] = struct{}{}
 		s.wg.Add(1)
+		s.mu.Unlock()
+
 		go func(c net.Conn) {
 			defer s.wg.Done()
-			defer c.Close()
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, c)
+				s.mu.Unlock()
+				_ = c.Close()
+			}()
 			s.handleConn(c)
 		}(conn)
 	}
@@ -73,15 +98,23 @@ func (s *Server) Addr() string {
 	return s.listener.Addr().String()
 }
 
-// Close stops accepting new connections and waits for active handlers to finish.
+// Close stops accepting new connections, closes active client sockets, and waits for handlers to finish.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	s.closed = true
 	ln := s.listener
+	active := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		active = append(active, c)
+	}
 	s.mu.Unlock()
+
 	var err error
 	if ln != nil {
 		err = ln.Close()
+	}
+	for _, c := range active {
+		_ = c.Close()
 	}
 	s.wg.Wait()
 	if s.AOF != nil {
@@ -94,7 +127,7 @@ func (s *Server) Close() error {
 
 func (s *Server) executeOne(args []string) resp.Value {
 	reply := s.Store.Exec(args)
-	if s.AOF != nil && len(args) > 0 && store.IsMutating(args[0]) && reply.Kind != resp.ErrorKind {
+	if s.AOF != nil && len(args) > 0 && store.IsMutating(args[0]) && reply.Kind != resp.ErrorKind && !reply.Null {
 		_ = s.AOF.Append(args)
 	}
 	return reply
@@ -108,7 +141,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	for {
 		val, err := resp.ReadValue(r)
 		if err != nil {
-			if !errors.Is(err, io.EOF) {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				_, _ = conn.Write(resp.Encode(resp.Value{Kind: resp.ErrorKind, Str: "ERR " + err.Error()}))
 			}
 			return
@@ -145,10 +178,12 @@ func (s *Server) handleConn(conn net.Conn) {
 				_, _ = conn.Write(resp.Encode(resp.Value{Kind: resp.ErrorKind, Str: "ERR EXEC without MULTI"}))
 				continue
 			}
+			s.execMu.Lock()
 			replies := make([]resp.Value, len(txQueue))
 			for i, qargs := range txQueue {
 				replies[i] = s.executeOne(qargs)
 			}
+			s.execMu.Unlock()
 			inTx = false
 			txQueue = nil
 			_, _ = conn.Write(resp.Encode(resp.Value{Kind: resp.ArrayKind, Array: replies}))
@@ -158,7 +193,9 @@ func (s *Server) handleConn(conn net.Conn) {
 				_, _ = conn.Write(resp.Encode(resp.Value{Kind: resp.SimpleString, Str: "QUEUED"}))
 				continue
 			}
+			s.execMu.RLock()
 			reply := s.executeOne(args)
+			s.execMu.RUnlock()
 			_, _ = conn.Write(resp.Encode(reply))
 		}
 	}

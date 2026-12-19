@@ -10,6 +10,11 @@ import (
 	"strings"
 )
 
+const (
+	maxBulkSize = 64 * 1024 * 1024
+	maxArrayLen = 1024 * 1024
+)
+
 // Kind identifies a RESP v2 wire value type.
 type Kind byte
 
@@ -38,13 +43,13 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 	}
 	switch Kind(prefix) {
 	case SimpleString, ErrorKind:
-		line, err := readLine(r)
+		line, err := readCRLFLine(r)
 		if err != nil {
 			return Value{}, err
 		}
 		return Value{Kind: Kind(prefix), Str: line}, nil
 	case IntegerKind:
-		line, err := readLine(r)
+		line, err := readCRLFLine(r)
 		if err != nil {
 			return Value{}, err
 		}
@@ -54,7 +59,7 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 		}
 		return Value{Kind: IntegerKind, Int: n}, nil
 	case BulkString:
-		line, err := readLine(r)
+		line, err := readCRLFLine(r)
 		if err != nil {
 			return Value{}, err
 		}
@@ -62,8 +67,14 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 		if err != nil {
 			return Value{}, fmt.Errorf("invalid RESP bulk length %q: %w", line, err)
 		}
-		if n < 0 {
+		if n == -1 {
 			return Value{Kind: BulkString, Null: true}, nil
+		}
+		if n < -1 {
+			return Value{}, fmt.Errorf("invalid negative RESP bulk length %d", n)
+		}
+		if n > maxBulkSize {
+			return Value{}, fmt.Errorf("RESP bulk length %d exceeds limit %d", n, maxBulkSize)
 		}
 		buf := make([]byte, n+2)
 		if _, err := io.ReadFull(r, buf); err != nil {
@@ -74,7 +85,7 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 		}
 		return Value{Kind: BulkString, Str: string(buf[:n])}, nil
 	case ArrayKind:
-		line, err := readLine(r)
+		line, err := readCRLFLine(r)
 		if err != nil {
 			return Value{}, err
 		}
@@ -82,8 +93,14 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 		if err != nil {
 			return Value{}, fmt.Errorf("invalid RESP array length %q: %w", line, err)
 		}
-		if count < 0 {
+		if count == -1 {
 			return Value{Kind: ArrayKind, Null: true}, nil
+		}
+		if count < -1 {
+			return Value{}, fmt.Errorf("invalid negative RESP array length %d", count)
+		}
+		if count > maxArrayLen {
+			return Value{}, fmt.Errorf("RESP array length %d exceeds limit %d", count, maxArrayLen)
 		}
 		items := make([]Value, count)
 		for i := 0; i < count; i++ {
@@ -95,9 +112,8 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 		}
 		return Value{Kind: ArrayKind, Array: items}, nil
 	default:
-		// Support inline space-separated commands for convenience
 		_ = r.UnreadByte()
-		line, err := readLine(r)
+		line, err := readInlineLine(r)
 		if err != nil {
 			return Value{}, err
 		}
@@ -110,7 +126,18 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 	}
 }
 
-func readLine(r *bufio.Reader) (string, error) {
+func readCRLFLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasSuffix(line, "\r\n") {
+		return "", errors.New("protocol error: expected CRLF line ending")
+	}
+	return strings.TrimSuffix(line, "\r\n"), nil
+}
+
+func readInlineLine(r *bufio.Reader) (string, error) {
 	line, err := r.ReadString('\n')
 	if err != nil {
 		return "", err

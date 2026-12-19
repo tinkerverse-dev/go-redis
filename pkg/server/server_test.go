@@ -98,20 +98,82 @@ func TestDataStructuresTTLAndTransactions(t *testing.T) {
 		t.Fatalf("unexpected SMEMBERS: %+v", v)
 	}
 
-	// MULTI/EXEC batch
+	// MULTI/EXEC batch and error paths
+	if v := roundTrip(t, conn, r, "EXEC"); v.Kind != resp.ErrorKind {
+		t.Fatalf("expected EXEC without MULTI error, got %+v", v)
+	}
+	if v := roundTrip(t, conn, r, "DISCARD"); v.Kind != resp.ErrorKind {
+		t.Fatalf("expected DISCARD without MULTI error, got %+v", v)
+	}
 	if v := roundTrip(t, conn, r, "MULTI"); v.Str != "OK" {
 		t.Fatalf("MULTI failed: %+v", v)
 	}
-	if v := roundTrip(t, conn, r, "SET", "txk", "10"); v.Str != "QUEUED" {
-		t.Fatalf("expected QUEUED, got %+v", v)
+	if v := roundTrip(t, conn, r, "MULTI"); v.Kind != resp.ErrorKind {
+		t.Fatalf("expected nested MULTI error, got %+v", v)
 	}
-	if v := roundTrip(t, conn, r, "INCR", "txk"); v.Str != "QUEUED" {
-		t.Fatalf("expected QUEUED, got %+v", v)
+	roundTrip(t, conn, r, "SET", "discarded", "no")
+	if v := roundTrip(t, conn, r, "DISCARD"); v.Str != "OK" {
+		t.Fatalf("DISCARD failed: %+v", v)
 	}
+	if v := roundTrip(t, conn, r, "GET", "discarded"); !v.Null {
+		t.Fatalf("DISCARD should not execute queued commands, got %+v", v)
+	}
+
+	roundTrip(t, conn, r, "MULTI")
+	roundTrip(t, conn, r, "SET", "txk", "10")
+	roundTrip(t, conn, r, "INCR", "txk")
 	execRes := roundTrip(t, conn, r, "EXEC")
 	if len(execRes.Array) != 2 || execRes.Array[1].Int != 11 {
 		t.Fatalf("unexpected EXEC output: %+v", execRes)
 	}
+}
+
+func TestMalformedRESPPipeliningAndGracefulClose(t *testing.T) {
+	srv, addr := startTestServer(t, nil, "")
+
+	// Pipelined commands in one write
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	r := bufio.NewReader(conn)
+	pipe := append(resp.CommandArray("SET", "p", "1"), resp.CommandArray("GET", "p")...)
+	if _, err := conn.Write(pipe); err != nil {
+		t.Fatalf("write pipeline: %v", err)
+	}
+	if v, err := resp.ReadValue(r); err != nil || v.Str != "OK" {
+		t.Fatalf("pipeline reply 1: %+v (err=%v)", v, err)
+	}
+	if v, err := resp.ReadValue(r); err != nil || v.Str != "1" {
+		t.Fatalf("pipeline reply 2: %+v (err=%v)", v, err)
+	}
+
+	// Malformed RESP returns an error frame and closes connection
+	badConn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial badConn: %v", err)
+	}
+	defer badConn.Close()
+	_, _ = badConn.Write([]byte("$abc\r\n"))
+	br := bufio.NewReader(badConn)
+	if v, err := resp.ReadValue(br); err != nil || v.Kind != resp.ErrorKind {
+		t.Fatalf("expected error reply for malformed RESP, got %+v (err=%v)", v, err)
+	}
+
+	// Keep conn open and idle; Server.Close() must not deadlock
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Close()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Server.Close deadlocked with an active idle client connection")
+	}
+	_ = conn.Close()
 }
 
 func TestConcurrentClientsAndAOFPersistence(t *testing.T) {
@@ -139,7 +201,6 @@ func TestConcurrentClientsAndAOFPersistence(t *testing.T) {
 	wg.Wait()
 	_ = srv1.Close()
 
-	// Restart server from AOF and verify persisted counter = 120
 	srv2, addr2 := startTestServer(t, nil, aofPath)
 	defer func() { _ = srv2.Close() }()
 	conn, err := net.Dial("tcp", addr2)
