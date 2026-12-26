@@ -1,5 +1,8 @@
 # go-redis
 
+[![CI](https://github.com/tinkerverse-dev/go-redis/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/go-redis/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A concurrent in-memory Redis-compatible server written in pure Go (zero third-party modules) supporting streaming RESP v2 framing, Strings/Lists/Hashes/Sets, lazy TTL expiration, Append-Only File (AOF) persistence with startup replay, and atomic `MULTI`/`EXEC`/`DISCARD` transactions.
 
 ## Architecture
